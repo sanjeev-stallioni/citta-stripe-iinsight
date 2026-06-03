@@ -1,0 +1,13 @@
+# Local testing helpers — not part of the distributed plugin
+/test/
+
+# OS / editor cruft
+.DS_Store
+Thumbs.db
+*.swp
+*~
+.idea/
+.vscode/
+
+# Logs
+*.log
