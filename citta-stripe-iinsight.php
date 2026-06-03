@@ -1,13 +1,13 @@
 <?php
 /**
  * Plugin Name:       CITTA Stripe to iinsight Bridge
- * Plugin URI:        https://ndis-citta.au/
+ * Plugin URI:        https://stallioni.com/
  * Description:       Receives Stripe payment webhooks, verifies them, logs each event, emails the team, and exposes a clearly-marked placeholder for the future iinsight case-creation API call (Phase 2).
  * Version:           1.0.0
  * Requires at least: 5.8
  * Requires PHP:      7.4
- * Author:            CITTA
- * Author URI:        https://ndis-citta.au/
+ * Author:            Stallioni Net Solutions
+ * Author URI:        https://stallioni.com/
  * License:           GPL-2.0-or-later
  * License URI:       https://www.gnu.org/licenses/gpl-2.0.html
  * Text Domain:       citta-stripe-iinsight
@@ -356,9 +356,15 @@ function citta_stripe_handle_webhook( WP_REST_Request $request ) {
 	$event_id   = isset( $event['id'] ) ? $event['id'] : '';
 
 	// --- 4. Filter by event type -----------------------------------------
-	// We only care about successful payment intents. For every other event we
-	// return 200 + ignored:true so Stripe marks it delivered and never retries.
-	if ( 'payment_intent.succeeded' !== $event_type ) {
+	// We drive off `checkout.session.completed` rather than
+	// `payment_intent.succeeded` on purpose: the program identifier is set as
+	// metadata on the Stripe Payment Link, and Stripe copies that metadata onto
+	// the Checkout Session — NOT onto the PaymentIntent. The session payload
+	// also carries customer_details (name/email/phone) and amount_total, so it
+	// has everything we need in one event. Any other event (including
+	// payment_intent.succeeded) is acknowledged with ignored:true so Stripe
+	// stops retrying and we never double-process the same payment.
+	if ( 'checkout.session.completed' !== $event_type ) {
 		return new WP_REST_Response(
 			array(
 				'ok'      => true,
@@ -373,7 +379,7 @@ function citta_stripe_handle_webhook( WP_REST_Request $request ) {
 	// unexpected problems. Expected partial failures are handled inline and
 	// still return 200 (see below) so Stripe doesn't hammer us with retries.
 	try {
-		return citta_stripe_process_payment_intent( $event, $event_id, $event_type, $payload );
+		return citta_stripe_process_checkout_session( $event, $event_id, $event_type, $payload );
 	} catch ( \Throwable $e ) {
 		// \Throwable catches both Exception and Error on PHP 7+.
 		citta_stripe_log( 'Unexpected error processing webhook: ' . $e->getMessage() );
@@ -458,7 +464,7 @@ function citta_stripe_verify_signature( $payload, $sig_header, $signing_secret )
  * ============================================================================= */
 
 /**
- * Process a verified payment_intent.succeeded event.
+ * Process a verified checkout.session.completed event.
  *
  * @param array  $event      Decoded Stripe event.
  * @param string $event_id   Stripe event id (evt_...).
@@ -466,12 +472,12 @@ function citta_stripe_verify_signature( $payload, $sig_header, $signing_secret )
  * @param string $payload    Raw JSON payload (stored verbatim for debugging).
  * @return WP_REST_Response
  */
-function citta_stripe_process_payment_intent( $event, $event_id, $event_type, $payload ) {
-	// The payment_intent object lives under data.object for this event type.
-	$intent = isset( $event['data']['object'] ) ? $event['data']['object'] : array();
+function citta_stripe_process_checkout_session( $event, $event_id, $event_type, $payload ) {
+	// The checkout.session object lives under data.object for this event type.
+	$session = isset( $event['data']['object'] ) ? $event['data']['object'] : array();
 
-	if ( empty( $intent ) || empty( $intent['id'] ) ) {
-		citta_stripe_log( 'payment_intent.succeeded had no usable data.object; ignoring.' );
+	if ( empty( $session ) || empty( $session['id'] ) ) {
+		citta_stripe_log( 'checkout.session.completed had no usable data.object; ignoring.' );
 		// Malformed-but-signed: returning 400 would make Stripe retry forever,
 		// so we accept it as "handled" and move on.
 		return new WP_REST_Response(
@@ -483,8 +489,25 @@ function citta_stripe_process_payment_intent( $event, $event_id, $event_type, $p
 		);
 	}
 
+	// A Checkout Session can complete WITHOUT being paid (e.g. delayed/async
+	// payment methods, where money settles later via
+	// checkout.session.async_payment_succeeded). Only act on genuinely paid
+	// sessions so we never email/log — or, in Phase 2, create a case — for a
+	// payment that has not actually cleared.
+	$payment_status = isset( $session['payment_status'] ) ? $session['payment_status'] : '';
+	if ( 'paid' !== $payment_status ) {
+		return new WP_REST_Response(
+			array(
+				'ok'      => true,
+				'ignored' => true,
+				'reason'  => 'unpaid_session',
+			),
+			200
+		);
+	}
+
 	// Pull out the fields we store. Helper does all the digging + sanitising.
-	$data = citta_stripe_extract_event_data( $intent, $event_id, $event_type );
+	$data = citta_stripe_extract_event_data( $session, $event_id, $event_type );
 
 	$logging_enabled = citta_stripe_option_bool( CITTA_STRIPE_OPT_ENABLE_LOGGING, true );
 
@@ -564,13 +587,17 @@ function citta_stripe_process_payment_intent( $event, $event_id, $event_type, $p
 }
 
 /**
- * Extract and sanitise the fields we care about from a payment_intent.
+ * Extract and sanitise the fields we care about from a Checkout Session.
  *
  * Everything returned here has already passed through the appropriate
  * sanitize_*() function, so callers can store it without further cleaning.
- * We never copy raw card data out — only the billing_details Stripe exposes.
+ * We never copy raw card data out — only the customer_details Stripe exposes.
  *
- * @param array  $intent     The payment_intent object (data.object).
+ * Why the session (not the payment_intent): the program metadata set on the
+ * Payment Link is copied onto the Checkout Session, and the session also
+ * carries customer_details and amount_total — everything in one object.
+ *
+ * @param array  $session    The checkout.session object (data.object).
  * @param string $event_id   Stripe event id.
  * @param string $event_type Event type.
  * @return array{
@@ -580,30 +607,51 @@ function citta_stripe_process_payment_intent( $event, $event_id, $event_type, $p
  *   customer_email:string, customer_phone:string
  * }
  */
-function citta_stripe_extract_event_data( $intent, $event_id, $event_type ) {
-	// Amount arrives in the smallest currency unit (cents). Convert to dollars.
-	$amount_cents = isset( $intent['amount'] ) ? (int) $intent['amount'] : 0;
+function citta_stripe_extract_event_data( $session, $event_id, $event_type ) {
+	// amount_total is the final charged amount in the smallest currency unit
+	// (cents). Convert to dollars.
+	$amount_cents = isset( $session['amount_total'] ) ? (int) $session['amount_total'] : 0;
 	$amount       = round( $amount_cents / 100, 2 );
 
-	$currency = isset( $intent['currency'] ) ? strtoupper( sanitize_text_field( $intent['currency'] ) ) : '';
+	$currency = isset( $session['currency'] ) ? strtoupper( sanitize_text_field( $session['currency'] ) ) : '';
 
-	// Program identifier lives in our own metadata on the Payment Link.
+	// Program identifier — our own metadata on the Payment Link, inherited by
+	// the session. This is the whole reason we listen to this event.
 	$program_key = '';
-	if ( isset( $intent['metadata']['program'] ) ) {
-		$program_key = sanitize_text_field( $intent['metadata']['program'] );
+	if ( isset( $session['metadata']['program'] ) ) {
+		$program_key = sanitize_text_field( $session['metadata']['program'] );
 	}
 
-	// Billing details live on the first charge. In modern API versions this is
-	// `latest_charge` (an id) but classic webhooks still expand `charges.data`.
-	// We read charges.data[0] as specified; if absent we degrade gracefully.
-	$billing = array();
-	if ( isset( $intent['charges']['data'][0]['billing_details'] ) ) {
-		$billing = $intent['charges']['data'][0]['billing_details'];
+	// Customer contact details live on the session's customer_details. phone is
+	// only present if phone-number collection is enabled on the Payment Link.
+	$details = isset( $session['customer_details'] ) && is_array( $session['customer_details'] )
+		? $session['customer_details']
+		: array();
+
+	// Prefer the INDIVIDUAL's name over the business name. When a Payment Link
+	// collects both (individual + business name), Stripe sets
+	// customer_details.name to the BUSINESS name and puts the actual person in
+	// customer_details.individual_name. An NDIS client case is about the person,
+	// so we use individual_name when present and fall back to the generic name.
+	$full_name = '';
+	if ( ! empty( $details['individual_name'] ) ) {
+		$full_name = sanitize_text_field( $details['individual_name'] );
+	} elseif ( ! empty( $details['name'] ) ) {
+		$full_name = sanitize_text_field( $details['name'] );
 	}
 
-	$full_name = isset( $billing['name'] ) ? sanitize_text_field( $billing['name'] ) : '';
-	$email     = isset( $billing['email'] ) ? sanitize_email( $billing['email'] ) : '';
-	$phone     = isset( $billing['phone'] ) ? sanitize_text_field( $billing['phone'] ) : '';
+	$email = isset( $details['email'] ) ? sanitize_email( $details['email'] ) : '';
+	$phone = isset( $details['phone'] ) ? sanitize_text_field( $details['phone'] ) : '';
+
+	// Idempotency key: prefer the PaymentIntent id (stable, one per payment).
+	// In a session it is an un-expanded string id. Fall back to the session id
+	// if for some reason there is no PaymentIntent (e.g. a zero-amount session).
+	$payment_intent_id = '';
+	if ( ! empty( $session['payment_intent'] ) && is_string( $session['payment_intent'] ) ) {
+		$payment_intent_id = $session['payment_intent'];
+	} else {
+		$payment_intent_id = $session['id'];
+	}
 
 	// Best-effort name split: first whitespace token is the first name, the
 	// remainder is the last name. This is deliberately simple — we surface the
@@ -617,7 +665,7 @@ function citta_stripe_extract_event_data( $intent, $event_id, $event_type ) {
 	}
 
 	return array(
-		'payment_intent_id' => sanitize_text_field( $intent['id'] ),
+		'payment_intent_id' => sanitize_text_field( $payment_intent_id ),
 		'event_id'          => sanitize_text_field( $event_id ),
 		'event_type'        => sanitize_text_field( $event_type ),
 		'amount'            => $amount,
@@ -1370,7 +1418,7 @@ function citta_stripe_render_settings_page() {
 
 		<div style="background:#fff;border:1px solid #dcd7ce;border-left:4px solid #3d4a42;padding:14px 18px;margin:16px 0;max-width:760px;">
 			<strong>Your webhook endpoint URL</strong>
-			<p style="margin:8px 0;">Add this as a webhook endpoint in your Stripe dashboard and send the <code>payment_intent.succeeded</code> event:</p>
+			<p style="margin:8px 0;">Add this as a webhook endpoint in your Stripe dashboard and send the <code>checkout.session.completed</code> event:</p>
 			<input
 				type="text"
 				readonly

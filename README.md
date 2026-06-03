@@ -14,7 +14,9 @@ calm, predictable, auditable behaviour over cleverness.
 
 1. Receives Stripe webhooks at a dedicated REST endpoint.
 2. **Verifies the Stripe signature** (HMAC-SHA256) before trusting any data.
-3. Processes only `payment_intent.succeeded` events; safely ignores the rest.
+3. Processes only `checkout.session.completed` (paid) events; safely ignores
+   the rest. This event carries the Payment Link's `program` metadata plus the
+   customer details, so program detection works without code changes.
 4. Extracts customer name, email, phone, amount, currency and program.
 5. **Logs** each event to a custom database table (with idempotency so Stripe's
    duplicate deliveries never double-process).
@@ -44,7 +46,7 @@ account credentials are confirmed. See the `PHASE 2` block in
 
 1. In the [Stripe Dashboard](https://dashboard.stripe.com/webhooks), add a new
    webhook endpoint and paste the URL above.
-2. Subscribe it to the **`payment_intent.succeeded`** event.
+2. Subscribe it to the **`checkout.session.completed`** event.
 3. Copy the endpoint's **Signing secret** (starts with `whsec_`).
 4. Paste it into **Settings → CITTA Stripe → Stripe Signing Secret** and save.
 
@@ -53,15 +55,22 @@ account credentials are confirmed. See the `PHASE 2` block in
 
 ## Program metadata
 
-So the plugin can label payments, each Stripe Payment Link should set a
-metadata key **`program`** with one of:
+So the plugin can label payments, each Stripe Payment Link must set a
+**Metadata** key named **`program`** (in the Payment Link's metadata section in
+the dashboard) with one of:
 
 | `program` value      | Displayed as               | Price (AUD) |
 | -------------------- | -------------------------- | ----------- |
 | `foundation`         | Citta Foundation Program   | $2,327.88   |
 | `integration_circle` | Citta Integration Circle   | $1,581.28   |
 
-Unknown or missing values are still logged; they simply show the raw key.
+This works because the plugin listens to `checkout.session.completed`, and
+Stripe copies the Payment Link's metadata onto the Checkout Session. (Note: this
+metadata does **not** appear on the PaymentIntent, which is why the plugin does
+not use the `payment_intent.succeeded` event.) Because the program is read from
+metadata, you can change a program's **price** in Stripe at any time without
+breaking program detection. Unknown or missing values are still logged; they
+simply show the raw key.
 
 ---
 
