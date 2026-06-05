@@ -1,9 +1,9 @@
 # CITTA Stripe to iinsight Bridge
 
 A lightweight, single-file WordPress plugin that receives **Stripe payment
-webhooks**, verifies them, logs each event, and emails the CITTA team. It also
-contains a clearly-marked placeholder for **Phase 2** — automatic client "case"
-creation in [iinsight](https://api-aus.iinsightonline.com/home).
+webhooks**, verifies them, logs each event, emails the CITTA team, and (Phase 2)
+automatically creates the client "case" in
+[iinsight](https://api-aus.iinsightonline.com/home).
 
 Built for CITTA, a trauma-informed NDIS recovery service. The code favours
 calm, predictable, auditable behaviour over cleverness.
@@ -21,15 +21,39 @@ calm, predictable, auditable behaviour over cleverness.
 5. **Logs** each event to a custom database table (with idempotency so Stripe's
    duplicate deliveries never double-process).
 6. **Emails** an admin notification to the configured address.
-7. Fires a `citta_stripe_payment_processed` action and leaves a labelled TODO
-   for the iinsight API call.
+7. Creates the iinsight case (Phase 2, when enabled) and fires a
+   `citta_stripe_payment_processed` action for any further extension.
 
-## What it will do (Phase 2 — placeholder only)
+## Phase 2 — automatic iinsight case creation (implemented)
 
-Create the client case in iinsight automatically once the Business Division,
-Service Contract, Finance Template IDs, default assignee/team, and service-
-account credentials are confirmed. See the `PHASE 2` block in
-`citta-stripe-iinsight.php`.
+When enabled, a successful payment also creates a **client (Person) case** in
+[iinsight](https://api-aus.iinsightonline.com/home):
+
+1. Authenticates (`POST /auth/login`, Basic Auth + form-data) and caches the
+   bearer token in a transient until it expires.
+2. `POST /api1/cases/new_client` with the customer data and the configured IDs.
+3. Stores the returned `case_number` in `iinsight_case_id` and sets
+   `iinsight_status` to `created` (or `failed`) — visible in the Event Log.
+4. Emails the team if creation fails, so the case can be created manually.
+
+Case creation only runs **after** the event row is logged, so a Stripe retry
+can never create a duplicate case.
+
+### Configuring Phase 2 (Settings → CITTA Stripe → iinsight Integration)
+
+| Setting | Notes |
+| --- | --- |
+| Enable integration | Off by default |
+| Environment | **UAT** (sandbox) or Production — separate URLs |
+| Client ID / Client Secret | Basic Auth pair (generated on the iinsight platform) |
+| iinsight Username / Password | Service-account user login (form-data) |
+| Business Division ID | from `GET /api1/cases/business_divisions` |
+| Service Contract ID | from `GET /api1/cases/service_contracts` |
+| Finance Template ID | from `GET /api1/cases/finance_templates` |
+| Team ID / Assigned-to User ID | from the iinsight Users endpoints |
+
+Secrets are never displayed back or logged; leaving a secret field blank keeps
+the stored value. Test in **UAT** before switching to Production.
 
 ---
 
@@ -53,24 +77,67 @@ account credentials are confirmed. See the `PHASE 2` block in
 > The stored secret is never displayed back or written to any log. Leave the
 > field blank when saving to keep the existing secret.
 
-## Program metadata
+> **Test vs Live mode:** Stripe keeps **separate** webhook endpoints and
+> **separate** signing secrets for sandbox/test and live. Pay in the same mode
+> as the endpoint you created, and paste **that mode's** signing secret. A
+> live-mode secret on a test payment (or vice versa) fails signature
+> verification (HTTP 401) and nothing is logged.
 
-So the plugin can label payments, each Stripe Payment Link must set a
-**Metadata** key named **`program`** (in the Payment Link's metadata section in
-the dashboard) with one of:
+> **Reachability:** Stripe must be able to reach the endpoint over the public
+> internet — a `localhost`/`.test` URL won't receive live webhooks. For local
+> testing use the Stripe CLI: `stripe listen --forward-to <webhook-url>`.
 
-| `program` value      | Displayed as               | Price (AUD) |
-| -------------------- | -------------------------- | ----------- |
-| `foundation`         | Citta Foundation Program   | $2,327.88   |
-| `integration_circle` | Citta Integration Circle   | $1,581.28   |
+## Configuring your Stripe Payment Links
+
+Each Payment Link needs a little configuration so the plugin can identify the
+program and collect the customer details iinsight requires.
+
+### 1. Program metadata (required)
+
+Set a **Metadata** key named **`program`** on the Payment Link (Dashboard →
+the link → Metadata) with one of:
+
+| `program` value      | Displayed as             |
+| -------------------- | ------------------------ |
+| `foundation`         | Citta Foundation Program |
+| `integration_circle` | Citta Integration Circle |
 
 This works because the plugin listens to `checkout.session.completed`, and
-Stripe copies the Payment Link's metadata onto the Checkout Session. (Note: this
-metadata does **not** appear on the PaymentIntent, which is why the plugin does
-not use the `payment_intent.succeeded` event.) Because the program is read from
-metadata, you can change a program's **price** in Stripe at any time without
-breaking program detection. Unknown or missing values are still logged; they
-simply show the raw key.
+Stripe copies the Payment Link's metadata onto the Checkout Session. (It does
+**not** appear on the PaymentIntent — which is why the plugin uses the Checkout
+Session event, not `payment_intent.succeeded`.) Unknown or missing values are
+still logged; they simply show the raw key.
+
+> **Per-link:** metadata lives on each individual Payment Link. A new link (e.g.
+> after a price change) needs its own `program` value.
+
+### 2. Customer fields to collect (Options section)
+
+| Option | Setting | Why |
+| --- | --- | --- |
+| **Collect customer names** | **On**, not optional | iinsight needs first + last name |
+| **Require phone number** | **On** (recommended) | maps to the iinsight case `mobile` |
+| Collect business names | Off | avoids the business name overwriting the person's name |
+| Collect customer addresses | Optional | not used by the plugin |
+
+Stripe collects the name as a **single field**; the plugin splits it (first word
+= first name, remainder = last name) and always keeps the full name. Email is
+collected automatically.
+
+### Prices
+
+Program **prices are managed entirely in Stripe** — the plugin reads the paid
+amount dynamically from each Checkout Session, so you can change a price (or
+spin up a new link) anytime without touching the plugin. The amount shown in the
+log and email always reflects what the customer actually paid.
+
+### Customer receipts / invoices
+
+This plugin emails **your team**, not the customer. If you want the customer to
+receive a **receipt**, enable it under Stripe **Settings → Customer emails**
+(note: Stripe only sends these in live mode, not sandbox). For a formal **tax
+invoice**, turn on **Post-payment invoice** on the Payment Link. Both are Stripe
+features, independent of this plugin.
 
 ---
 
@@ -149,16 +216,21 @@ Each row has a **View raw payload** section for debugging.
 - WordPress 5.8+
 - PHP 7.4+
 
-## Extending (Phase 2 hook)
+## Extending
+
+The iinsight integration (Phase 2) is built in. For anything **further** — a
+CRM sync, a Slack ping, a second email — hook the action that fires after every
+processed payment:
 
 ```php
 add_action( 'citta_stripe_payment_processed', function ( $data ) {
-    // $data contains sanitised payment + customer fields.
-    // Implement the iinsight case-creation call here.
+    // $data contains the sanitised payment + customer fields
+    // (program_label, amount, customer_name, customer_email, etc.).
 } );
 ```
 
 ---
 
-_Version 1.0.0 — Phase 1 (webhook, logging, email) complete; Phase 2 (iinsight
-case creation) stubbed and clearly marked in the code._
+_Version 1.1.0 — Phase 1 (webhook, logging, email) and Phase 2 (automatic
+iinsight case creation) both implemented. Configure Phase 2 under Settings →
+CITTA Stripe and test in the UAT sandbox before going live._

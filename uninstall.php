@@ -37,8 +37,14 @@ $citta_all_options = array(
 	'citta_stripe_enable_emails',
 	'citta_stripe_email_subject',
 	'citta_stripe_email_body',
+	'citta_stripe_iinsight',
 	'citta_stripe_delete_on_uninstall',
 	'citta_stripe_db_version',
+);
+
+// Transients created by the plugin (cached iinsight token).
+$citta_all_transients = array(
+	'citta_stripe_iinsight_token',
 );
 
 $citta_table_basename = 'citta_stripe_events';
@@ -64,6 +70,11 @@ $wpdb->query( "DROP TABLE IF EXISTS {$citta_table}" );
 // --- Remove every option we created ----------------------------------------
 foreach ( $citta_all_options as $citta_option ) {
 	delete_option( $citta_option );
+}
+
+// --- Remove transients we created ------------------------------------------
+foreach ( $citta_all_transients as $citta_transient ) {
+	delete_transient( $citta_transient );
 }
 
 // On multisite, options are per-site; a network-wide cleanup would loop over

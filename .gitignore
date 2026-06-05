@@ -1,6 +1,9 @@
 # Local testing helpers — not part of the distributed plugin
 /test/
 
+# Internal docs (API reference, screenshots, notes) — keep local, never publish.
+/docs/
+
 # OS / editor cruft
 .DS_Store
 Thumbs.db

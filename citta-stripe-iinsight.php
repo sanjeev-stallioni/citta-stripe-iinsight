@@ -3,7 +3,7 @@
  * Plugin Name:       CITTA Stripe to iinsight Bridge
  * Plugin URI:        https://stallioni.com/
  * Description:       Receives Stripe payment webhooks, verifies them, logs each event, emails the team, and exposes a clearly-marked placeholder for the future iinsight case-creation API call (Phase 2).
- * Version:           1.0.0
+ * Version:           1.1.0
  * Requires at least: 5.8
  * Requires PHP:      7.4
  * Author:            Stallioni Net Solutions
@@ -42,7 +42,7 @@ if ( ! defined( 'ABSPATH' ) ) {
  * other plugin in the wp_options table.
  * ============================================================================= */
 
-define( 'CITTA_STRIPE_VERSION', '1.0.0' );
+define( 'CITTA_STRIPE_VERSION', '1.1.0' );
 
 // File path + URL helpers (kept even in a single-file plugin for future assets).
 define( 'CITTA_STRIPE_FILE', __FILE__ );
@@ -65,6 +65,16 @@ define( 'CITTA_STRIPE_OPT_EMAIL_SUBJECT', 'citta_stripe_email_subject' );
 define( 'CITTA_STRIPE_OPT_EMAIL_BODY', 'citta_stripe_email_body' );
 define( 'CITTA_STRIPE_OPT_DELETE_ON_UNINSTALL', 'citta_stripe_delete_on_uninstall' );
 define( 'CITTA_STRIPE_OPT_DB_VERSION', 'citta_stripe_db_version' );
+
+// Phase 2 — iinsight integration. All iinsight settings live in ONE array
+// option (there are ~11 of them) so saving, sanitising, and uninstall cleanup
+// stay simple. The cached access token lives in a transient.
+define( 'CITTA_STRIPE_OPT_IIN', 'citta_stripe_iinsight' );
+define( 'CITTA_STRIPE_IIN_TOKEN_TRANSIENT', 'citta_stripe_iinsight_token' );
+
+// iinsight base URLs per environment (from the API docs).
+define( 'CITTA_STRIPE_IIN_URL_UAT', 'https://api-aus-uat.iinsightonline.com' );
+define( 'CITTA_STRIPE_IIN_URL_PROD', 'https://api-aus.iinsightonline.com' );
 
 // Settings API group + page slugs.
 define( 'CITTA_STRIPE_SETTINGS_GROUP', 'citta_stripe_settings_group' );
@@ -550,27 +560,26 @@ function citta_stripe_process_checkout_session( $event, $event_id, $event_type, 
 	/* =====================================================================
 	 * PHASE 2 — iinsight API Integration
 	 * ---------------------------------------------------------------------
-	 * This is where the call to iinsight's API will be added once we have:
-	 *   - Confirmed Business Division, Service Contract, Finance Template IDs
-	 *   - Confirmed default assignee and team
-	 *   - The dedicated iinsight service-account user credentials
+	 * Create the client case in iinsight. See SECTION 9 for the auth/token
+	 * caching and the new_client call itself. The flow:
+	 *   1. Authenticate (POST /auth/login, Basic Auth + form-data) — cached.
+	 *   2. POST /api1/cases/new_client with the customer + configured IDs.
+	 *   3. Update iinsight_case_id + iinsight_status on our log row.
+	 *   4. Email the team if creation fails.
 	 *
-	 * The flow will be:
-	 *   1. Authenticate to iinsight (POST /auth/login with Basic Auth + form-data)
-	 *   2. Cache the access token in a transient (valid 3600s)
-	 *   3. POST to /api1/cases/new_client with the customer data
-	 *   4. Update the iinsight_case_id and iinsight_status fields in our log
-	 *   5. Send a follow-up email if creation fails
-	 *
-	 * API documentation: https://api-aus.iinsightonline.com/home
-	 * =====================================================================
-	 */
+	 * IMPORTANT — idempotency: we only attempt creation when the DB row was
+	 * inserted successfully ($db_ok). That row is our duplicate guard, so if a
+	 * Stripe retry arrives later it is short-circuited above and we never
+	 * create the same case twice. Without a row we skip creation rather than
+	 * risk a duplicate case in iinsight.
+	 * ===================================================================== */
+	if ( $logging_enabled && $db_ok && citta_iinsight_enabled() ) {
+		citta_iinsight_create_case_for_event( $data );
+	}
 
-	// TODO: Implement iinsight case creation here.
-
-	// Fire an action so the Phase 2 integration (or any future extension) can
-	// hook in without us having to touch this core handler again. Subscribers
-	// receive the fully-extracted, sanitised event data.
+	// Fire an action so any future extension can hook in without us having to
+	// touch this core handler again. Subscribers receive the fully-extracted,
+	// sanitised event data.
 	do_action( 'citta_stripe_payment_processed', $data );
 
 	// We always 200 here: the payment genuinely succeeded on Stripe's side, and
@@ -756,6 +765,32 @@ function citta_stripe_insert_event( $data, $payload ) {
 	// A false result on a UNIQUE collision is the idempotency net catching a
 	// race — not a true error — so we don't treat it as fatal upstream.
 	return false !== $result;
+}
+
+/**
+ * Update the iinsight columns on an existing event row.
+ *
+ * Used by Phase 2 to record the outcome of the case-creation attempt against
+ * the row we already logged for this payment.
+ *
+ * @param string $payment_intent_id Row key.
+ * @param string $iinsight_case_id  The iinsight case_number (empty on failure).
+ * @param string $status            'created' or 'failed'.
+ * @return void
+ */
+function citta_stripe_update_iinsight_status( $payment_intent_id, $iinsight_case_id, $status ) {
+	global $wpdb;
+
+	$wpdb->update(
+		citta_stripe_table_name(),
+		array(
+			'iinsight_case_id' => $iinsight_case_id,
+			'iinsight_status'  => $status,
+		),
+		array( 'payment_intent_id' => $payment_intent_id ),
+		array( '%s', '%s' ),
+		array( '%s' )
+	);
 }
 
 /* =============================================================================
@@ -1440,7 +1475,7 @@ function citta_stripe_render_settings_page() {
 		</form>
 
 		<p style="max-width:760px;color:#8a8278;font-size:12px;">
-			Phase 2 (automatic iinsight case creation) is not yet active. Payments are recorded and your team is emailed; case creation will be enabled once the iinsight configuration is confirmed.
+			Phase 2 (automatic iinsight case creation) is available in the section below. When enabled, each successful payment creates a client case in iinsight, and the result appears in the Event Log&rsquo;s iinsight Status column. Test in the UAT sandbox first.
 		</p>
 	</div>
 	<?php
@@ -1534,5 +1569,448 @@ function citta_stripe_render_log_page() {
 			</table>
 		<?php endif; ?>
 	</div>
+	<?php
+}
+
+/* =============================================================================
+ * SECTION 9 — PHASE 2: iinsight INTEGRATION
+ * -----------------------------------------------------------------------------
+ * Authenticate to iinsight, cache the token, and create the client case when a
+ * payment is processed. All iinsight settings live in ONE array option
+ * (CITTA_STRIPE_OPT_IIN) so there are no surprises at uninstall time.
+ *
+ * Reference (confirmed from the iinsight Developer Portal):
+ *   - POST {base}/auth/login           Basic Auth (Client ID/secret) + form-data
+ *                                       grant_type=password, username, password
+ *                                       -> { access_token, expires_in, ... }
+ *   - POST {base}/api1/cases/new_client Bearer token + the fields below.
+ * ============================================================================= */
+
+/**
+ * Return the iinsight settings array, merged over safe defaults.
+ *
+ * @return array<string,string>
+ */
+function citta_iinsight_settings() {
+	$defaults = array(
+		'enable'               => '',
+		'env'                  => 'uat', // Default to the safe UAT sandbox.
+		'client_id'            => '',
+		'client_secret'        => '',
+		'username'             => '',
+		'password'             => '',
+		'business_division_id' => '',
+		'service_contract_id'  => '',
+		'finance_template_id'  => '',
+		'team_id'              => '',
+		'assigned_to'          => '',
+	);
+
+	$saved = get_option( CITTA_STRIPE_OPT_IIN, array() );
+	if ( ! is_array( $saved ) ) {
+		$saved = array();
+	}
+
+	return array_merge( $defaults, $saved );
+}
+
+/**
+ * Is the iinsight integration switched on?
+ *
+ * @return bool
+ */
+function citta_iinsight_enabled() {
+	$s = citta_iinsight_settings();
+	return ! empty( $s['enable'] );
+}
+
+/**
+ * Base URL for the configured environment.
+ *
+ * @return string
+ */
+function citta_iinsight_base_url() {
+	$s = citta_iinsight_settings();
+	return ( 'production' === $s['env'] ) ? CITTA_STRIPE_IIN_URL_PROD : CITTA_STRIPE_IIN_URL_UAT;
+}
+
+/**
+ * Obtain an iinsight access token, using a cached one when available.
+ *
+ * The token is cached in a transient for (expires_in - 60s) so we authenticate
+ * at most once per hour rather than on every webhook. We NEVER log the
+ * credentials or the token itself.
+ *
+ * @param bool $force Force a fresh login, ignoring any cached token.
+ * @return string|WP_Error Access token on success, WP_Error on failure.
+ */
+function citta_iinsight_get_token( $force = false ) {
+	if ( ! $force ) {
+		$cached = get_transient( CITTA_STRIPE_IIN_TOKEN_TRANSIENT );
+		if ( ! empty( $cached ) ) {
+			return $cached;
+		}
+	}
+
+	$s = citta_iinsight_settings();
+
+	if ( empty( $s['client_id'] ) || empty( $s['client_secret'] ) || empty( $s['username'] ) || empty( $s['password'] ) ) {
+		return new WP_Error( 'citta_iinsight_no_creds', 'iinsight credentials are not fully configured.' );
+	}
+
+	// Basic Auth header carries the Client ID / Client secret pair. The
+	// grant_type=password form body carries the iinsight user login.
+	$response = wp_remote_post(
+		citta_iinsight_base_url() . '/auth/login',
+		array(
+			'timeout' => 20,
+			'headers' => array(
+				'Authorization' => 'Basic ' . base64_encode( $s['client_id'] . ':' . $s['client_secret'] ),
+			),
+			'body'    => array(
+				'grant_type' => 'password',
+				'username'   => $s['username'],
+				'password'   => $s['password'],
+			),
+		)
+	);
+
+	if ( is_wp_error( $response ) ) {
+		citta_stripe_log( 'iinsight login transport error: ' . $response->get_error_message() );
+		return $response;
+	}
+
+	$code = wp_remote_retrieve_response_code( $response );
+	$body = json_decode( wp_remote_retrieve_body( $response ), true );
+
+	if ( 200 !== (int) $code || empty( $body['access_token'] ) ) {
+		// Log the status code but never the body (it may echo credentials).
+		citta_stripe_log( 'iinsight login failed with HTTP ' . $code . '.' );
+		return new WP_Error( 'citta_iinsight_login_failed', 'iinsight login failed (HTTP ' . $code . ').' );
+	}
+
+	$token   = $body['access_token'];
+	$expires = isset( $body['expires_in'] ) ? (int) $body['expires_in'] : 3600;
+
+	// Keep a 60s safety margin so we never use a token in its final second.
+	set_transient( CITTA_STRIPE_IIN_TOKEN_TRANSIENT, $token, max( 60, $expires - 60 ) );
+
+	return $token;
+}
+
+/**
+ * High-level helper: create the iinsight case for a processed event and record
+ * the outcome on our log row. Emails the team on failure.
+ *
+ * This wraps the raw API call so the webhook handler stays readable. It never
+ * throws — any problem is logged and surfaced via the iinsight_status column.
+ *
+ * @param array $data Extracted event data.
+ * @return void
+ */
+function citta_iinsight_create_case_for_event( $data ) {
+	$result = citta_iinsight_create_case( $data );
+
+	if ( is_wp_error( $result ) ) {
+		citta_stripe_update_iinsight_status( $data['payment_intent_id'], '', 'failed' );
+		citta_stripe_log( 'iinsight case creation failed for ' . $data['payment_intent_id'] . ': ' . $result->get_error_message() );
+		citta_iinsight_send_failure_email( $data, $result->get_error_message() );
+		return;
+	}
+
+	citta_stripe_update_iinsight_status( $data['payment_intent_id'], (string) $result['case_id'], 'created' );
+	citta_stripe_log( 'iinsight case created for ' . $data['payment_intent_id'] . ' (case ' . $result['case_id'] . ').' );
+}
+
+/**
+ * Create a new client (Person) case in iinsight.
+ *
+ * Maps our Stripe customer data plus the configured division/contract/template/
+ * team/assignee IDs onto the new_client form fields. Retries once with a fresh
+ * token if the first attempt is rejected as unauthorised (expired token).
+ *
+ * @param array $data Extracted event data.
+ * @return array{case_id:string,case_n:string}|WP_Error
+ */
+function citta_iinsight_create_case( $data ) {
+	$s = citta_iinsight_settings();
+
+	// These IDs are mandatory for new_client and can only come from CITTA's
+	// iinsight configuration. Fail clearly (and early) if any are missing.
+	$required = array( 'business_division_id', 'service_contract_id', 'finance_template_id', 'team_id', 'assigned_to' );
+	foreach ( $required as $key ) {
+		if ( '' === trim( (string) $s[ $key ] ) ) {
+			return new WP_Error( 'citta_iinsight_config', 'iinsight setting "' . $key . '" is not configured.' );
+		}
+	}
+
+	// iinsight requires both names for a Person case. Stripe may only give one
+	// word, so fall back to a placeholder rather than have the API reject us.
+	$first_name = '' !== $data['first_name'] ? $data['first_name'] : $data['customer_name'];
+	$last_name  = '' !== $data['last_name'] ? $data['last_name'] : '-';
+
+	$amount_display = citta_stripe_format_amount( $data['amount'], $data['currency'] );
+
+	$fields = array(
+		'case_type'            => 1, // 1 = Person.
+		'business_division_id' => $s['business_division_id'],
+		'service_contract_id'  => $s['service_contract_id'],
+		'finance_template_id'  => $s['finance_template_id'],
+		'case_status'          => 'Paid – Awaiting Booking',
+		'team_id'              => $s['team_id'],
+		'assigned_to'          => $s['assigned_to'],
+		'first_name'           => $first_name,
+		'last_name'            => $last_name,
+		'email'                => $data['customer_email'],
+		'mobile'               => $data['customer_phone'],
+		'reason_for_referral'  => $data['program_label'],
+		// Traceability: tie the iinsight case back to the exact Stripe payment.
+		'comments'             => sprintf(
+			'Created automatically from a Stripe payment. Program: %s. Amount: %s. Payment Intent: %s.',
+			$data['program_label'],
+			$amount_display,
+			$data['payment_intent_id']
+		),
+	);
+
+	$result = citta_iinsight_post_new_client( $fields );
+
+	// A 401 means the cached token expired between calls — refresh once.
+	if ( is_wp_error( $result ) && 'citta_iinsight_unauthorized' === $result->get_error_code() ) {
+		$token = citta_iinsight_get_token( true );
+		if ( is_wp_error( $token ) ) {
+			return $token;
+		}
+		$result = citta_iinsight_post_new_client( $fields );
+	}
+
+	return $result;
+}
+
+/**
+ * Low-level POST to /api1/cases/new_client with a Bearer token.
+ *
+ * @param array $fields Form fields to send.
+ * @return array{case_id:string,case_n:string}|WP_Error
+ */
+function citta_iinsight_post_new_client( $fields ) {
+	$token = citta_iinsight_get_token();
+	if ( is_wp_error( $token ) ) {
+		return $token;
+	}
+
+	$response = wp_remote_post(
+		citta_iinsight_base_url() . '/api1/cases/new_client',
+		array(
+			'timeout' => 30,
+			'headers' => array(
+				'Authorization' => 'Bearer ' . $token,
+			),
+			'body'    => $fields,
+		)
+	);
+
+	if ( is_wp_error( $response ) ) {
+		return $response;
+	}
+
+	$code = (int) wp_remote_retrieve_response_code( $response );
+	$body = json_decode( wp_remote_retrieve_body( $response ), true );
+
+	if ( 401 === $code ) {
+		return new WP_Error( 'citta_iinsight_unauthorized', 'iinsight rejected the token (HTTP 401).' );
+	}
+
+	// Success is signalled by a case_number in the response.
+	if ( ( 200 === $code || 201 === $code ) && is_array( $body ) && ! empty( $body['case_number'] ) ) {
+		return array(
+			'case_id' => (string) $body['case_number'],
+			'case_n'  => isset( $body['case_n'] ) ? (string) $body['case_n'] : '',
+		);
+	}
+
+	// Anything else is a failure. Capture iinsight's message if it sent one.
+	$message = is_array( $body ) && ! empty( $body['response'] ) ? $body['response'] : 'Unexpected response';
+	return new WP_Error( 'citta_iinsight_create_failed', 'iinsight new_client failed (HTTP ' . $code . '): ' . $message );
+}
+
+/**
+ * Email the team when an iinsight case could not be created, so a human can
+ * create it manually. Plain, calm text in keeping with CITTA's tone.
+ *
+ * @param array  $data    Extracted event data.
+ * @param string $message Failure reason (already free of secrets).
+ * @return void
+ */
+function citta_iinsight_send_failure_email( $data, $message ) {
+	$to = get_option( CITTA_STRIPE_OPT_ADMIN_EMAIL, '' );
+	if ( empty( $to ) || ! is_email( $to ) ) {
+		return;
+	}
+
+	$subject = sprintf( 'Action needed — iinsight case not created — %s', $data['program_label'] );
+
+	$lines = array(
+		'A Stripe payment was received and logged, but the iinsight case could not be created automatically. Please create it manually.',
+		'',
+		'Program: ' . $data['program_label'],
+		'Name: ' . ( '' !== $data['customer_name'] ? $data['customer_name'] : '—' ),
+		'Email: ' . ( '' !== $data['customer_email'] ? $data['customer_email'] : '—' ),
+		'Phone: ' . ( '' !== $data['customer_phone'] ? $data['customer_phone'] : '—' ),
+		'Payment Intent: ' . $data['payment_intent_id'],
+		'',
+		'Reason: ' . $message,
+	);
+
+	// Plain text keeps this readable and avoids any ambiguity in an alert.
+	wp_mail( $to, $subject, implode( "\n", $lines ) );
+}
+
+/* ---- iinsight settings (registered on the same settings page) ------------ */
+
+add_action( 'admin_init', 'citta_iinsight_register_settings' );
+
+/**
+ * Register the single iinsight settings array + its section/field.
+ *
+ * @return void
+ */
+function citta_iinsight_register_settings() {
+	register_setting(
+		CITTA_STRIPE_SETTINGS_GROUP,
+		CITTA_STRIPE_OPT_IIN,
+		array(
+			'type'              => 'array',
+			'sanitize_callback' => 'citta_iinsight_sanitize_settings',
+			'default'           => array(),
+		)
+	);
+
+	add_settings_section(
+		'citta_iinsight_section',
+		'iinsight Integration (Phase 2)',
+		'citta_iinsight_section_intro',
+		CITTA_STRIPE_SETTINGS_PAGE
+	);
+
+	add_settings_field(
+		CITTA_STRIPE_OPT_IIN,
+		'iinsight Settings',
+		'citta_iinsight_render_fields',
+		CITTA_STRIPE_SETTINGS_PAGE,
+		'citta_iinsight_section'
+	);
+}
+
+/**
+ * Sanitise the iinsight settings array.
+ *
+ * Password-type fields (client_secret, password) follow the same "blank keeps
+ * the stored value" rule as the Stripe signing secret, so saving the form never
+ * wipes a working secret.
+ *
+ * @param mixed $input Raw submitted array.
+ * @return array<string,string>
+ */
+function citta_iinsight_sanitize_settings( $input ) {
+	$input    = is_array( $input ) ? $input : array();
+	$existing = citta_iinsight_settings();
+
+	$clean = array();
+
+	$clean['enable'] = empty( $input['enable'] ) ? '' : '1';
+	$clean['env']    = ( isset( $input['env'] ) && 'production' === $input['env'] ) ? 'production' : 'uat';
+
+	// Plain text / numeric-ish ID fields.
+	foreach ( array( 'client_id', 'username', 'business_division_id', 'service_contract_id', 'finance_template_id', 'team_id', 'assigned_to' ) as $key ) {
+		$clean[ $key ] = isset( $input[ $key ] ) ? sanitize_text_field( $input[ $key ] ) : '';
+	}
+
+	// Secrets: keep existing value if the field was left blank.
+	foreach ( array( 'client_secret', 'password' ) as $key ) {
+		$submitted = isset( $input[ $key ] ) ? trim( (string) $input[ $key ] ) : '';
+		$clean[ $key ] = ( '' !== $submitted ) ? $submitted : ( isset( $existing[ $key ] ) ? $existing[ $key ] : '' );
+	}
+
+	// If credentials changed, drop any cached token so we re-login next time.
+	delete_transient( CITTA_STRIPE_IIN_TOKEN_TRANSIENT );
+
+	return $clean;
+}
+
+/**
+ * Intro text for the iinsight settings section.
+ *
+ * @return void
+ */
+function citta_iinsight_section_intro() {
+	echo '<p style="max-width:640px;color:#50555a;">When enabled, a successful payment automatically creates a client case in iinsight. Use the UAT sandbox first. Look up the ID values with the iinsight List endpoints (Business Divisions, Service Contracts, Finance Templates).</p>';
+}
+
+/**
+ * Render all iinsight settings inputs (one array option, name="opt[key]").
+ *
+ * @return void
+ */
+function citta_iinsight_render_fields() {
+	$s        = citta_iinsight_settings();
+	$opt      = CITTA_STRIPE_OPT_IIN;
+	$has_sec  = ! empty( $s['client_secret'] );
+	$has_pass = ! empty( $s['password'] );
+
+	// Small helper to print a labelled text input bound to the array option.
+	$text = function ( $key, $label, $value, $placeholder = '' ) use ( $opt ) {
+		printf(
+			'<tr><th scope="row"><label>%s</label></th><td><input type="text" name="%s[%s]" value="%s" class="regular-text" placeholder="%s" /></td></tr>',
+			esc_html( $label ),
+			esc_attr( $opt ),
+			esc_attr( $key ),
+			esc_attr( $value ),
+			esc_attr( $placeholder )
+		);
+	};
+	?>
+	<table class="form-table" role="presentation"><tbody>
+		<tr>
+			<th scope="row"><label>Enable integration</label></th>
+			<td>
+				<label>
+					<input type="checkbox" name="<?php echo esc_attr( $opt ); ?>[enable]" value="1" <?php checked( ! empty( $s['enable'] ) ); ?> />
+					Create an iinsight case automatically on each successful payment.
+				</label>
+			</td>
+		</tr>
+		<tr>
+			<th scope="row"><label>Environment</label></th>
+			<td>
+				<label style="margin-right:16px;"><input type="radio" name="<?php echo esc_attr( $opt ); ?>[env]" value="uat" <?php checked( 'production' !== $s['env'] ); ?> /> UAT (sandbox)</label>
+				<label><input type="radio" name="<?php echo esc_attr( $opt ); ?>[env]" value="production" <?php checked( 'production' === $s['env'] ); ?> /> Production</label>
+			</td>
+		</tr>
+
+		<?php $text( 'client_id', 'Client ID (Basic Auth user)', $s['client_id'], 'generated on iinsight platform' ); ?>
+		<tr>
+			<th scope="row"><label>Client Secret (Basic Auth pass)</label></th>
+			<td>
+				<input type="password" name="<?php echo esc_attr( $opt ); ?>[client_secret]" value="" autocomplete="new-password" class="regular-text" placeholder="<?php echo $has_sec ? 'Stored — leave blank to keep' : 'client secret'; ?>" />
+			</td>
+		</tr>
+		<?php $text( 'username', 'iinsight Username', $s['username'], 'service-account user login' ); ?>
+		<tr>
+			<th scope="row"><label>iinsight Password</label></th>
+			<td>
+				<input type="password" name="<?php echo esc_attr( $opt ); ?>[password]" value="" autocomplete="new-password" class="regular-text" placeholder="<?php echo $has_pass ? 'Stored — leave blank to keep' : 'service-account password'; ?>" />
+			</td>
+		</tr>
+
+		<?php
+		$text( 'business_division_id', 'Business Division ID', $s['business_division_id'], 'e.g. 1' );
+		$text( 'service_contract_id', 'Service Contract ID', $s['service_contract_id'], 'e.g. 35' );
+		$text( 'finance_template_id', 'Finance Template ID', $s['finance_template_id'], 'e.g. 94' );
+		$text( 'team_id', 'Team ID', $s['team_id'], 'e.g. 4228' );
+		$text( 'assigned_to', 'Assigned-to User ID', $s['assigned_to'], 'e.g. 132' );
+		?>
+	</tbody></table>
+	<p class="description">Secrets are never displayed back or written to logs. Leaving a secret field blank keeps the stored value.</p>
 	<?php
 }
